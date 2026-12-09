@@ -14,11 +14,23 @@
 | `gsb-mq-new` | `redis:7-alpine` | 新消息队列（切流目标） |
 | `gsb-stress` | 自建 `stress/` | 并发压测端：上报/领单/回执/切流/停旧队列/对账 |
 
-设计要点：**数据库是状态源，Redis 队列只是派单通道**。队列里只放派单号；
-租期超时由派单服务内的 sweeper 线程（默认 100ms 一拍）把单子置回
-`PENDING` 并重新推入**当时的当前队列**，所以旧队列停掉后在途单照样重派。
-领单在队列之外还有一条 DB 兜底扫描（`FOR UPDATE SKIP LOCKED`），任何
-"库里 PENDING 但队列消息缺失"的单子都不会卡死。
+设计要点：**数据库是状态源，Redis 队列只是派单通道**。队列里只放派单号。
+`/claim` 以队列消息为提示，但**以数据库为准**：弹出非 PENDING 的残留消息后
+立即回退到 `FOR UPDATE SKIP LOCKED` 扫描，因此"入队失败只落库"的单、以及
+切流回退前已迁入目标队列的单，在新单持续上报时同样能领走。`wait_ms` 等待
+期间不会整秒空等；`wait_ms=0` 时也不在队列上阻塞。租期超时由派单服务内的
+sweeper 线程（默认 100ms 一拍）把单子置回 `PENDING` 并重新推入**当时的当前
+队列**，所以旧队列停掉后在途单照样重派。
+
+队列 I/O 一律使用短 socket 超时，且**任何应用锁都不跨网络 I/O 持有**；某个队列
+容器卡住不回包时，`/health`、`/status` 与 `POST /cutover` 仍须在 2 秒内返回，
+不可达队列深度为 `null`。队列故障后短暂熔断（`QUEUE_RETRY_S` 默认 0.5s），
+避免每次请求都付一次超时。
+
+`/cutover` 先翻转当前队列指针，再等待翻转前已选中旧队列的写入落定（
+`CUTOVER_SETTLE_S` 默认 0.5s），然后排空旧队列；因此切流完成后并发新单不会
+再落入旧队列。排空中途目标队列报错则**回 502 并退回原队列指针**，已迁出的单
+因仍在库中 `PENDING`，由 `/claim` 的 DB 路径照常领走。
 
 ## API（派单服务，端口 8000）
 
@@ -28,7 +40,8 @@
   - 同站同序号、参数原样 → `200 {dispatch_no, duplicated:true}` 返回原号；
   - 同站同序号、参数不同 → `409 conflict`。
 - `POST /claim` `{lease_ms, wait_ms?}` → `200 {dispatch_no, ..., lease_token,
-  lease_expires_at}`；租期内该单独占。无单可领 → `404`。
+  lease_expires_at}`；租期内该单独占。无单可领 → `404`（仅在确实没有
+  `PENDING` 单、且等满 `wait_ms` 后才返回）。
 - `POST /ack` `{dispatch_no, lease_token, trip_level}`
   - 凭据有效且未过期 → 置 `DONE` 并记录跳闸等级，不再重派；
   - 旧凭据/过期凭据 → `409 stale_or_expired_token`，**不改任何状态**。
@@ -69,6 +82,13 @@ docker compose down
 
 ```bash
 python3 tests/sim/run_sim.py        # 退出码 0 = PASS
+```
+
+另有针对故障场景的回归检查（队列卡死不回包时端点时限、DB 待领单/切流回退
+单的领取、残留队列头、排空中途目标报错回退等）：
+
+```bash
+python3 tests/adv/run_adv.py        # 退出码 0 = PASS
 ```
 
 已用多种子（4 组）、300 单/16 线程、90% 才切流等场景验证通过。

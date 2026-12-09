@@ -16,9 +16,26 @@ Responsibilities:
   - /status    : current queue, cutover progress, queue depths, order counts.
   - /reconcile : current queue, cutover duration, every order's status/trip_level.
 
-State of record lives in PostgreSQL; the Redis queues are only the dispatch
-channel. Expired leases are swept back to PENDING and re-pushed to whatever
-queue is current at that moment, so orders survive the old queue being stopped.
+Design notes (important for operating with an unresponsive queue):
+
+State of record lives in PostgreSQL; the Redis queues are only a dispatch
+hint channel. Because the DB is authoritative, /claim selects the oldest
+PENDING row directly (FOR UPDATE SKIP LOCKED) instead of trusting a queue
+message. That makes claims independent of queue health and makes orders that
+never made it into a queue (push failed) or that were moved to the target
+queue before a cutover rollback immediately claimable, even while new orders
+keep arriving.
+
+Every Redis operation uses a short socket timeout and no application lock is
+ever held across network I/O, so an unresponsive ("stuck") queue container
+cannot drag /health, /status or /cutover. Queue depth of an unreachable queue
+is reported as null.
+
+/cutover flips the pointer under the state condition, then waits briefly for
+pushes that started before the flip to settle before draining; consequently
+no post-cutover push can land in the old queue once the cutover reports
+completed. It drains with a strict time budget and reverts the pointer with a
+502 if the target queue fails mid-drain.
 """
 
 import os
@@ -38,6 +55,21 @@ REDIS_OLD_URL = os.environ.get("REDIS_OLD_URL", "redis://localhost:6390/0")
 REDIS_NEW_URL = os.environ.get("REDIS_NEW_URL", "redis://localhost:6391/0")
 SWEEP_INTERVAL = float(os.environ.get("SWEEP_INTERVAL_MS", "100")) / 1000.0
 QUEUE_KEY = "dispatch:orders"
+
+# Every queue call must fail fast: a stuck container must never be able to
+# hold a request for anywhere near the 2s responsiveness budget.
+QUEUE_SOCKET_TIMEOUT = float(os.environ.get("QUEUE_SOCKET_TIMEOUT_S", "0.4"))
+# Max time to let pushes that started before the cutover flip finish before
+# the source queue is drained. Bounded so /cutover stays under 2 seconds.
+CUTOVER_SETTLE_S = float(os.environ.get("CUTOVER_SETTLE_S", "0.5"))
+# Claim polling granularity while no PENDING order exists.
+CLAIM_POLL_S = 0.05
+# Max time a single /claim blocks on a queue pop (wait_ms=0 uses an
+# immediate RPOP). Bounded so the queue hint can never overrun the wait budget.
+CLAIM_QUEUE_WAIT_S = 0.35
+# After a queue operation fails, stop probing that queue for this long. Avoids
+# paying the socket timeout once per request when a container is hung.
+QUEUE_RETRY_S = float(os.environ.get("QUEUE_RETRY_S", "0.5"))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -98,28 +130,76 @@ def make_redis(url):
     return redis.Redis.from_url(
         url,
         decode_responses=True,
-        socket_timeout=2.0,
-        socket_connect_timeout=2.0,
+        socket_timeout=QUEUE_SOCKET_TIMEOUT,
+        socket_connect_timeout=QUEUE_SOCKET_TIMEOUT,
     )
 
 
 QUEUES = {"old": make_redis(REDIS_OLD_URL), "new": make_redis(REDIS_NEW_URL)}
 
-# Active-queue pointer + cutover bookkeeping. Guarded by state_lock; the lock
-# is held while flipping the pointer AND while pushing, so a report can never
-# land in a queue the drainer has already finished with.
-state_lock = threading.Lock()
-state = {"current": "old", "cutover": None}
+# Per-queue circuit breaker: after a failed operation, skip that queue for
+# QUEUE_RETRY_S instead of paying the socket timeout on every request.
+_queue_fault_lock = threading.Lock()
+_queue_fault = {"old": 0.0, "new": 0.0}
+
+
+def queue_usable(name):
+    with _queue_fault_lock:
+        return time.monotonic() >= _queue_fault[name]
+
+
+def queue_note_ok(name):
+    with _queue_fault_lock:
+        _queue_fault[name] = 0.0
+
+
+def queue_note_fault(name):
+    with _queue_fault_lock:
+        _queue_fault[name] = time.monotonic() + QUEUE_RETRY_S
+
+
+def queue_call(name, fn, *args, **kwargs):
+    """Run a short queue operation, tripping the breaker on transport errors."""
+    try:
+        out = fn(*args, **kwargs)
+    except redis.RedisError:
+        queue_note_fault(name)
+        raise
+    queue_note_ok(name)
+    return out
+
+
+# Active-queue pointer + cutover bookkeeping. `state_lock` is a Condition so
+# pushes can announce completion and /cutover can wait for pre-flip pushes to
+# settle. It is held only for in-memory bookkeeping -- never across queue I/O,
+# so a stuck queue cannot block /health or /status behind it.
+state_lock = threading.Condition()
+state = {
+    "current": "old",
+    "cutover": None,
+    "inflight": {"old": 0, "new": 0},
+}
 
 
 def push_current(dispatch_no):
-    """Push to whichever queue is current right now (atomic wrt cutover flip).
+    """Push to whichever queue is current right now.
 
-    Queue discipline is LPUSH in / BRPOP out (FIFO).
+    The queue name is resolved under the lock and the push happens *outside*
+    it, while an in-flight counter lets /cutover know when every push that
+    chose the source queue has finished (and therefore can no longer append to
+    a queue that has already been drained).
+
+    Queue discipline is LPUSH in / RPOP out (FIFO).
     """
     with state_lock:
         name = state["current"]
-        QUEUES[name].lpush(QUEUE_KEY, dispatch_no)
+        state["inflight"][name] += 1
+    try:
+        queue_call(name, QUEUES[name].lpush, QUEUE_KEY, dispatch_no)
+    finally:
+        with state_lock:
+            state["inflight"][name] -= 1
+            state_lock.notify_all()
     return name
 
 
@@ -180,8 +260,8 @@ def report():
         try:
             push_current(dno)
         except redis.RedisError:
-            # Order is safely PENDING in the DB; the claim path falls back to a
-            # DB scan when the queue comes up short, so nothing is lost.
+            # Order is safely PENDING in the DB; /claim selects PENDING rows
+            # from the DB directly, so a lost queue message cannot strand it.
             app.logger.warning("queue push failed for %s", dno)
         return jsonify({"dispatch_no": dno, "duplicated": False, "status": "PENDING"}), 200
 
@@ -216,6 +296,14 @@ def try_claim_one(cur, dno, token, lease_s):
 
 
 def try_claim_any(cur, token, lease_s):
+    """Lease the oldest PENDING order, whichever queue (if any) it sits in.
+
+    Postgres SKIP LOCKED keeps exclusive leases without blocking concurrent
+    claimers. This is the DB fallback that runs *whenever* the queue hint
+    fails to yield a claimable order -- not only when the queue was empty --
+    so DB-only orders (push failed) and orders moved to the target queue
+    before a cutover rollback stay claimable while fresh orders keep arriving.
+    """
     cur.execute(
         """
         UPDATE orders o
@@ -249,15 +337,24 @@ def claim():
     deadline = time.monotonic() + wait_ms / 1000.0
 
     while True:
+        # Queue hint pop. Only block on the queue when there is budget left
+        # AND the queue is healthy; a tripped breaker goes straight to the DB
+        # fallback so a hung container costs zero wait and no per-request
+        # socket timeout.
         dno = None
         with state_lock:
             qname = state["current"]
-        try:
-            item = QUEUES[qname].brpop(QUEUE_KEY, timeout=1)
-            if item:
-                dno = item[1]
-        except redis.RedisError:
-            time.sleep(0.05)
+        if queue_usable(qname):
+            try:
+                if wait_ms > 0:
+                    item = queue_call(qname, QUEUES[qname].brpop, QUEUE_KEY,
+                                      timeout=CLAIM_QUEUE_WAIT_S)
+                else:
+                    item = queue_call(qname, QUEUES[qname].rpop, QUEUE_KEY)
+                if item:
+                    dno = item[1]
+            except redis.RedisError:
+                pass
 
         token = uuid.uuid4().hex
         conn = dbpool.getconn()
@@ -267,9 +364,12 @@ def claim():
                     row = None
                     if dno is not None:
                         row = try_claim_one(cur, dno, token, lease_s)
-                    if row is None and dno is None:
-                        # Queue empty/unreachable: DB fallback so a backlog
-                        # order is never stuck behind a lost queue message.
+                    if row is None:
+                        # Queue hint failed to yield a claimable order (empty,
+                        # unreachable, or a stale/non-PENDING head). The DB is
+                        # the source of truth, so fall back to it unconditionally:
+                        # otherwise a backlog order with no usable queue message
+                        # would starve behind a stream of fresh reports.
                         row = try_claim_any(cur, token, lease_s)
                     if row:
                         return jsonify({
@@ -285,8 +385,15 @@ def claim():
         finally:
             dbpool.putconn(conn)
 
-        if time.monotonic() >= deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             return jsonify({"error": "no_order_available"}), 404
+        # Do not burn a whole second when wait_ms=0 or when less remains than
+        # the next queue poll: the DB fallback above already ran.
+        if remaining < CLAIM_POLL_S:
+            time.sleep(remaining)
+        else:
+            time.sleep(CLAIM_POLL_S)
 
 
 # ---------------------------------------------------------------------------
@@ -341,6 +448,14 @@ def ack():
 # /cutover
 # ---------------------------------------------------------------------------
 
+def _ping_target(name):
+    try:
+        queue_call(name, QUEUES[name].ping)
+        return True
+    except redis.RedisError:
+        return False
+
+
 @app.post("/cutover")
 def cutover():
     body = request.get_json(force=True, silent=True) or {}
@@ -348,19 +463,31 @@ def cutover():
     if target not in QUEUES:
         return jsonify({"error": "unknown_queue", "queues": sorted(QUEUES)}), 400
 
+    # Pre-check without doing any I/O under the lock.
     with state_lock:
-        source = state["current"]
         cov = state["cutover"]
         if cov and cov["state"] == "in_progress":
             return jsonify({"error": "cutover_in_progress"}), 409
+        source = state["current"]
         if source == target:
             return jsonify({"message": "already_on_target",
                             "current_queue": source, "cutover": cov}), 200
-        try:
-            QUEUES[target].ping()
-        except redis.RedisError:
-            return jsonify({"error": "target_queue_unreachable", "target": target}), 502
-        started = datetime.now(timezone.utc)
+
+    # Reachability check happens outside the lock and under the short socket
+    # timeout, so a stuck queue can neither block nor poison the lock.
+    if not _ping_target(target):
+        return jsonify({"error": "target_queue_unreachable", "target": target}), 502
+
+    started = datetime.now(timezone.utc)
+    with state_lock:
+        # Re-check: another cutover may have completed while we pinged.
+        if state["cutover"] and state["cutover"]["state"] == "in_progress":
+            return jsonify({"error": "cutover_in_progress"}), 409
+        source = state["current"]
+        if source == target:
+            return jsonify({"message": "already_on_target",
+                            "current_queue": source,
+                            "cutover": state["cutover"]}), 200
         # Flip first: every push from here on goes to the target queue, so once
         # the source drains empty it stays empty.
         state["current"] = target
@@ -373,6 +500,15 @@ def cutover():
             "duration_ms": None,
             "drained": 0,
         }
+        settle_deadline = time.monotonic() + CUTOVER_SETTLE_S
+        # Let pushes that resolved the source queue before the flip finish.
+        # Without this, such a push could append to `source` after the drain
+        # below had already decided it was empty.
+        while state["inflight"][source] > 0:
+            remaining = settle_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            state_lock.wait(remaining)
 
     src, dst = QUEUES[source], QUEUES[target]
     drained = 0
@@ -380,20 +516,20 @@ def cutover():
     failed = False
     while True:
         try:
-            item = src.rpop(QUEUE_KEY)  # oldest first
+            item = queue_call(source, src.rpop, QUEUE_KEY)  # oldest first
         except redis.RedisError:
             # Source unreachable mid-drain: anything left there is still
-            # PENDING in the DB and reachable via the claim fallback.
+            # PENDING in the DB and reachable via /claim's DB selection.
             break
         if item is None:
             empty_hits += 1
-            if empty_hits >= 3:
+            if empty_hits >= 2:
                 break
-            time.sleep(0.05)
+            time.sleep(0.02)
             continue
         empty_hits = 0
         try:
-            dst.lpush(QUEUE_KEY, item)  # keeps FIFO order in the target
+            queue_call(target, dst.lpush, QUEUE_KEY, item)  # keeps FIFO in target
             drained += 1
         except redis.RedisError:
             try:
@@ -403,16 +539,19 @@ def cutover():
             failed = True
             break
 
+    completed = datetime.now(timezone.utc)
     if failed:
+        # Target failed mid-drain: revert the active pointer so new reports
+        # keep going to the source queue. Already-drained items are still
+        # PENDING in the DB and claimable via the DB path.
         with state_lock:
             state["current"] = source
             state["cutover"] = {"state": "failed", "from": source, "to": target,
                                 "started_at": started.isoformat(),
-                                "completed_at": datetime.now(timezone.utc).isoformat(),
+                                "completed_at": completed.isoformat(),
                                 "duration_ms": None, "drained": drained}
         return jsonify({"error": "cutover_failed", "current_queue": source}), 502
 
-    completed = datetime.now(timezone.utc)
     duration_ms = (completed - started).total_seconds() * 1000.0
     with state_lock:
         state["cutover"].update({"state": "completed",
@@ -435,10 +574,13 @@ def status():
                     "cutover": dict(state["cutover"]) if state["cutover"] else None}
     depths = {}
     for name, q in QUEUES.items():
+        if not queue_usable(name):
+            depths[name] = None  # breaker open: don't pay the timeout again
+            continue
         try:
-            depths[name] = q.llen(QUEUE_KEY)
+            depths[name] = queue_call(name, q.llen, QUEUE_KEY)
         except redis.RedisError:
-            depths[name] = None  # queue unreachable (e.g. old MQ stopped)
+            depths[name] = None  # queue unreachable (e.g. old MQ stopped/stuck)
     counts = {}
     conn = dbpool.getconn()
     try:
@@ -515,7 +657,7 @@ def sweeper():
                 try:
                     push_current(dno)
                 except redis.RedisError:
-                    pass  # still PENDING in DB; claim fallback will find it
+                    pass  # still PENDING in DB; /claim's DB path will find it
         except Exception as exc:  # keep the sweeper alive no matter what
             app.logger.warning("sweeper error: %s", exc)
         time.sleep(SWEEP_INTERVAL)
