@@ -1,0 +1,79 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: gsb-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: dispatch
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d dispatch"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [gsb]
+
+  mq-old:
+    image: redis:7-alpine
+    container_name: gsb-mq-old
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [gsb]
+
+  mq-new:
+    image: redis:7-alpine
+    container_name: gsb-mq-new
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [gsb]
+
+  dispatch:
+    build: ./dispatch
+    container_name: gsb-dispatch
+    environment:
+      DB_DSN: postgresql://postgres:postgres@db:5432/dispatch
+      REDIS_OLD_URL: redis://mq-old:6379/0
+      REDIS_NEW_URL: redis://mq-new:6379/0
+      SWEEP_INTERVAL_MS: "100"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      mq-old:
+        condition: service_healthy
+      mq-new:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [gsb]
+
+  stress:
+    build: ./stress
+    container_name: gsb-stress
+    environment:
+      DISPATCH_URL: http://dispatch:8000
+      OLD_MQ_CONTAINER: gsb-mq-old
+      STOP_OLD_MQ: "1"
+      NUM_ORDERS: "120"
+      WORKERS: "8"
+    volumes:
+      # required so the client can stop the old queue container mid-scenario
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      dispatch:
+        condition: service_started
+    networks: [gsb]
+
+networks:
+  gsb:
+    driver: bridge
